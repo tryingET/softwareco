@@ -18,15 +18,18 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(HERE.parent))
     from ubs_service import gates as gates_mod  # type: ignore[import-not-found]
     from ubs_service import pin as pin_mod  # type: ignore[import-not-found]
+    from ubs_service import reports as reports_mod  # type: ignore[import-not-found]
     from ubs_service import store as store_mod  # type: ignore[import-not-found]
 else:
     from . import gates as gates_mod
     from . import pin as pin_mod
+    from . import reports as reports_mod
     from . import store as store_mod
 
 # Re-export storage helpers used by tests and callers.
 append_ledger = store_mod.append_ledger
 denylisted_sets = store_mod.denylisted_sets
+gc_generations = store_mod.gc_generations
 materialize_generation = store_mod.materialize_generation
 read_ledger = store_mod.read_ledger
 write_pin_atomic = store_mod.write_pin_atomic
@@ -127,100 +130,56 @@ def cmd_status(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root) if args.state_root else pin_mod.default_state_root()
     repo_dir = Path(args.repo)
     entries = store_mod.read_ledger(state_root)
-    deny_commits, deny_trees = store_mod.denylisted_sets(entries)
-    pin_info: dict[str, object] | None = None
-    pin_error: str | None = None
-    try:
-        pin_info = pin_mod.resolve_pin(state_root=state_root).as_dict()
-    except pin_mod.PinError as exc:
-        pin_error = str(exc)
-
-    upstream_main: str | None = None
-    if (repo_dir / ".git").exists():
-        for ref_name in ("origin/main^{commit}", "main^{commit}"):
-            try:
-                upstream_main = store_mod.git_out(repo_dir, "rev-parse", "--verify", ref_name)
-                break
-            except store_mod.StoreError:
-                continue
-
-    last_qualify = next((r for r in reversed(entries) if r.get("event") == "qualify"), None)
-    summary = {
-        "state_root": str(state_root),
-        "pin": pin_info,
-        "pin_error": pin_error,
-        "upstream_main": upstream_main,
-        "aligned_with_upstream": bool(pin_info and upstream_main and pin_info["commit"] == upstream_main),
-        "denylisted_commits": sorted(deny_commits),
-        "denylisted_trees": sorted(deny_trees),
-        "last_qualify": last_qualify,
-        "ledger_entries": len(entries),
-    }
+    summary = reports_mod.build_status_summary(state_root, repo_dir, entries)
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
-        if pin_info:
-            print(
-                f"live pin:  {str(pin_info['commit'])[:12]} ({pin_info['version']}) "
-                f"prev={str(pin_info['previous_commit'] or 'none')[:12]}"
-            )
-            print(f"scanner:   {pin_info['scanner']} sha256={str(pin_info['ubs_sha256'])[:16]}")
-        else:
-            print(f"live pin:  MISSING ({pin_error})")
-        print(f"upstream:  {upstream_main[:12] if upstream_main else 'unavailable'}")
-        if last_qualify:
-            print(
-                f"last run:  {last_qualify.get('verdict')} "
-                f"commit={str(last_qualify.get('commit', ''))[:12]} at={last_qualify.get('at')}"
-            )
-        print(f"denylist:  {len(deny_commits)} commit(s), ledger={len(entries)} event(s)")
+        for line in reports_mod.format_status_lines(summary):
+            print(line)
     return 0
 
 
-def _evaluate_candidate(
-    incumbent: pin_mod.ResolvedPin,
-    gen: dict[str, str],
-    *,
-    state_root: Path,
-    sentinels_path: Path,
-    scratch_root: Path,
-    full_suite: bool,
-    skip_canary: bool,
-    canary_repos: list[Path] | None,
-    canary_timeout: int,
-) -> tuple[str, str, dict[str, object], dict[str, object] | None, dict[str, object] | None]:
-    gen_dir = Path(gen["generation_dir"])
-    g1 = gates_mod.run_sentinels(gen_dir, gen["ubs_sha256"], manifest_path=sentinels_path, scratch_root=scratch_root)
-    if not g1["ok"]:
-        return "REGRESSION", "gate1_sentinels_failed", g1, None, None
-    g2 = gates_mod.run_integrity_and_suite(
-        gen_dir, gen["tree_sha256"], full_suite=full_suite, scratch_root=scratch_root
-    )
-    if not g2["ok"]:
-        return "REGRESSION", "gate2_integrity_or_suite_failed", g1, g2, None
-    report_path = state_root / "reports" / f"canary-{gen['commit'][:12]}-{incumbent.commit[:12]}.json"
-    g3 = gates_mod.run_canary_and_smoke(
-        incumbent.scanner,
-        incumbent.ubs_sha256,
-        gen_dir,
-        gen["ubs_sha256"],
-        owner_root=OWNER_ROOT,
-        report_path=report_path,
-        scratch_root=scratch_root,
-        skip_canary=skip_canary,
-        canary_repos=canary_repos,
-        canary_timeout=canary_timeout,
-    )
-    if g3.get("infra_error"):
-        return "INFRA_ERROR", "gate3_canary_setup_error", g1, g2, g3
-    if not g3["ok"]:
-        return "REGRESSION", "gate3_canary_or_smoke_failed", g1, g2, g3
-    canary = g3["canary"]
-    dropped = int(canary.get("criticals_dropped", 0))
-    added = int(canary.get("criticals_added", 0))
-    if dropped > 0 or added > 0:
-        return "PASS_WITH_FINDING_DIFF", f"criticals_dropped={dropped},criticals_added={added}", g1, g2, g3
-    return "PASS", "all_gates_green", g1, g2, g3
+def cmd_diff(args: argparse.Namespace) -> int:
+    state_root = Path(args.state_root) if args.state_root else pin_mod.default_state_root()
+    entries = store_mod.read_ledger(state_root)
+    live_pin: pin_mod.ResolvedPin | None = None
+    try:
+        live_pin = pin_mod.resolve_pin(state_root=state_root)
+    except pin_mod.PinError:
+        live_pin = None
+    diff_info = reports_mod.build_finding_diff(state_root, args.commit, entries, live_pin)
+    if args.json:
+        print(json.dumps(diff_info, indent=2, sort_keys=True))
+    else:
+        for line in reports_mod.format_finding_diff(diff_info):
+            print(line)
+    return 0
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    state_root = Path(args.state_root) if args.state_root else pin_mod.default_state_root()
+    with store_mod.writer_lock(state_root):
+        res = store_mod.gc_generations(
+            state_root,
+            keep_recent=args.keep,
+            dry_run=args.dry_run,
+            mode="manual",
+            record_empty=True,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        prefix = "dry-run: " if args.dry_run else ""
+        removed = res["removed"]
+        kept = res["kept"]
+        skipped = res["skipped"]
+        print(
+            f"{prefix}gc: kept={len(kept)} removed={len(removed)} skipped={len(skipped)} "
+            f"(keep_recent={res['keep_recent']})"
+        )
+        for commit in removed:
+            print(f"  removed: {commit}")
+    return 0
 
 
 def cmd_qualify(args: argparse.Namespace) -> int:
@@ -235,21 +194,36 @@ def cmd_qualify(args: argparse.Namespace) -> int:
         entries = store_mod.read_ledger(state_root)
         deny_commits, deny_trees = store_mod.denylisted_sets(entries)
 
+        def finish(payload: dict[str, object], rc: int, active_pin: pin_mod.ResolvedPin) -> int:
+            latest_entries = store_mod.read_ledger(state_root)
+            staleness, alerted = reports_mod.maybe_alert_staleness(repo_dir, active_pin, latest_entries, state_root)
+            payload["staleness"] = staleness
+            if alerted:
+                payload["staleness_alerted"] = True
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return rc
+
         commit, source_label = select_candidate(
             repo_dir, entries, ref=args.ref, soak_hours=args.soak_hours, state_root=state_root
         )
         if source_label.endswith(":unsoaked"):
-            print(json.dumps({"verdict": "WAITING_SOAK", "commit": commit, "source": source_label,
-                              "live_commit": incumbent.commit}, indent=2, sort_keys=True))
-            return 0
+            return finish(
+                {"verdict": "WAITING_SOAK", "commit": commit, "source": source_label, "live_commit": incumbent.commit},
+                0,
+                incumbent,
+            )
         if commit == incumbent.commit and not args.force:
-            print(json.dumps({"verdict": "CURRENT", "commit": commit, "live_commit": incumbent.commit},
-                             indent=2, sort_keys=True))
-            return 0
+            return finish(
+                {"verdict": "CURRENT", "commit": commit, "live_commit": incumbent.commit},
+                0,
+                incumbent,
+            )
         if commit in deny_commits:
-            print(json.dumps({"verdict": "DENYLISTED", "commit": commit, "live_commit": incumbent.commit},
-                             indent=2, sort_keys=True))
-            return 0
+            return finish(
+                {"verdict": "DENYLISTED", "commit": commit, "live_commit": incumbent.commit},
+                0,
+                incumbent,
+            )
 
         g0 = gates_mod.preflight_tools()
         if not g0["ok"]:
@@ -259,14 +233,15 @@ def cmd_qualify(args: argparse.Namespace) -> int:
             })
             store_mod.notify_doorbell(entries, state_root, f"env:{','.join(g0['missing'])}",
                                       "UBS autopromote blocked by host tools", f"Missing: {g0['missing']}")
-            print(json.dumps(rec, indent=2, sort_keys=True))
-            return 2
+            return finish(rec, 2, incumbent)
 
         gen = store_mod.materialize_generation(repo_dir, commit, state_root)
         if gen["tree_sha256"] in deny_trees:
-            print(json.dumps({"verdict": "DENYLISTED_TREE", "commit": commit, "tree_sha256": gen["tree_sha256"]},
-                             indent=2, sort_keys=True))
-            return 0
+            return finish(
+                {"verdict": "DENYLISTED_TREE", "commit": commit, "tree_sha256": gen["tree_sha256"]},
+                0,
+                incumbent,
+            )
 
         pol_hash = _policy_hash(args.full_suite, args.skip_canary, sentinels_path)
         if not args.force:
@@ -278,13 +253,12 @@ def cmd_qualify(args: argparse.Namespace) -> int:
                         and row.get("verdict") in ("PASS", "PASS_WITH_FINDING_DIFF", "REGRESSION")):
                     if row["verdict"] == "PASS" and args.auto_promote:
                         break
-                    print(json.dumps({"verdict": "CACHED_" + str(row["verdict"]), "cached": row},
-                                     indent=2, sort_keys=True))
-                    return 0 if row["verdict"] in ("PASS", "PASS_WITH_FINDING_DIFF") else 1
+                    rc = 0 if row["verdict"] in ("PASS", "PASS_WITH_FINDING_DIFF") else 1
+                    return finish({"verdict": "CACHED_" + str(row["verdict"]), "cached": row}, rc, incumbent)
 
         canary_repos = [Path(r) for r in args.canary_repo] if args.canary_repo else None
-        verdict, reason, g1, g2, g3 = _evaluate_candidate(
-            incumbent, gen, state_root=state_root, sentinels_path=sentinels_path,
+        verdict, reason, g1, g2, g3 = gates_mod.evaluate_candidate(
+            incumbent, gen, owner_root=OWNER_ROOT, state_root=state_root, sentinels_path=sentinels_path,
             scratch_root=scratch_root, full_suite=args.full_suite, skip_canary=args.skip_canary,
             canary_repos=canary_repos, canary_timeout=args.canary_timeout,
         )
@@ -303,6 +277,8 @@ def cmd_qualify(args: argparse.Namespace) -> int:
         })
 
         promoted = False
+        active_pin = incumbent
+        gc_res: dict[str, object] | None = None
         if verdict == "PASS" and args.auto_promote:
             doc = {
                 "schema": pin_mod.SCHEMA, "commit": commit, "version": gen["version"],
@@ -310,11 +286,12 @@ def cmd_qualify(args: argparse.Namespace) -> int:
                 "previous_commit": incumbent.commit, "evidence_ref": f"ledger:{evidence_sha256}",
                 "promoted_at": store_mod.utc_now(),
             }
-            store_mod.write_pin_atomic(doc, state_root)
+            active_pin = store_mod.write_pin_atomic(doc, state_root)
             store_mod.append_ledger(state_root, {
                 "event": "promote", "mode": "auto", "commit": commit, "version": gen["version"],
                 "previous_commit": incumbent.commit, "evidence_sha256": evidence_sha256,
             })
+            gc_res = store_mod.gc_generations(state_root, keep_recent=5, dry_run=False, mode="auto", record_empty=False)
             promoted = True
             store_mod.notify_doorbell(entries, state_root, f"promoted:{commit}",
                                       f"UBS auto-promoted to {gen['version']}",
@@ -322,7 +299,7 @@ def cmd_qualify(args: argparse.Namespace) -> int:
         elif verdict == "PASS_WITH_FINDING_DIFF":
             store_mod.notify_doorbell(entries, state_root, f"approve:{commit}:{evidence_sha256[:12]}",
                                       f"UBS {gen['version']} ready for approval ({reason})",
-                                      f"Run: ubs-promote approve {commit} --evidence {evidence_sha256}")
+                                      f"Run: ubs-promote diff {commit[:12]} && ubs-promote approve {commit} --evidence {evidence_sha256}")
         elif verdict in ("REGRESSION", "INFRA_ERROR"):
             failed_names = [c["name"] for c in g1.get("cases", []) if not c.get("ok")]
             sig = f"{verdict}:{reason}:{','.join(failed_names)}"
@@ -330,8 +307,10 @@ def cmd_qualify(args: argparse.Namespace) -> int:
                                       f"UBS candidate {gen['version']} held ({verdict})",
                                       f"Commit {commit[:10]} held ({reason}); live pin {incumbent.commit[:10]} unchanged.")
 
-        print(json.dumps({"promoted": promoted, "qualify": qual_rec}, indent=2, sort_keys=True))
-        return 0 if verdict in ("PASS", "PASS_WITH_FINDING_DIFF") else 1
+        out_payload: dict[str, object] = {"promoted": promoted, "qualify": qual_rec}
+        if gc_res is not None:
+            out_payload["gc"] = gc_res
+        return finish(out_payload, 0 if verdict in ("PASS", "PASS_WITH_FINDING_DIFF") else 1, active_pin)
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
@@ -378,6 +357,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
             "version": resolved.version, "previous_commit": resolved.previous_commit,
             "evidence_sha256": args.evidence,
         })
+        store_mod.gc_generations(state_root, keep_recent=5, dry_run=False, mode="auto", record_empty=False)
     print(json.dumps(resolved.as_dict(), indent=2, sort_keys=True))
     return 0
 
@@ -467,6 +447,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb = sub.add_parser("rollback", help="Durably denylist current generation and restore previous_commit")
     p_rb.add_argument("--reason", default="operator rollback", help="Reason recorded in ledger.jsonl")
     p_rb.set_defaults(func=cmd_rollback)
+
+    p_diff = sub.add_parser("diff", help="Inspect canary critical finding diffs and approval eligibility")
+    p_diff.add_argument("commit", help="Full or prefix commit SHA (4-40 hex chars)")
+    p_diff.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_gc = sub.add_parser("gc", help="Remove expired unreferenced generation archives safely")
+    p_gc.add_argument("--keep", type=int, default=5, help="Number of recent promoted generations to retain")
+    p_gc.add_argument("--dry-run", action="store_true", help="Report expired archives without modifying disk or ledger")
+    p_gc.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_gc.set_defaults(func=cmd_gc)
     return parser
 
 

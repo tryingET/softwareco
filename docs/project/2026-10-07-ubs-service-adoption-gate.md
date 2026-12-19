@@ -87,9 +87,20 @@ Use `scripts/ubs-promote` to manage generations and promotions:
 ./scripts/ubs-promote qualify --auto-promote --soak-hours 24 --full-suite
 
 # Approve a finding-diff candidate or roll back (durably denylisting the rolled-back generation)
+./scripts/ubs-promote diff <commit-or-prefix>
 ./scripts/ubs-promote approve <40-hex-commit> --evidence <64-hex-evidence>
 ./scripts/ubs-promote rollback --reason "<why>"
+
+# Bounded generation GC (also runs automatically after every promotion; retains active,
+# previous_commit, the 5 most recent promoted generations, and pending approvable candidates)
+./scripts/ubs-promote gc [--keep 5] [--dry-run]
 ```
+
+Machine-wide CLI invocations (`~/.local/bin/ubs -> scripts/ubs-pin-shim`) resolve the same
+declarative pin via `/usr/bin/python3 -I local/ubs_service/pin.py resolve --lines` and fail
+closed (exit 2) on a missing or invalid pin. `ubs-promote status` reports >30-day lag against
+`origin/main`, and `ubs-promote qualify` emits at most one weekly deduplicated `nodecode-doorbell`
+alert naming the held upstream commit and failing sentinels while lag exceeds 30 days.
 
 Nightly unattended qualification runs via the user timer `local/ubs_service/systemd/ubs-autopromote.timer`
 (scheduled after `contrib-integrate.service`).

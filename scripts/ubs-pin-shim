@@ -1,0 +1,41 @@
+#!/usr/bin/env sh
+# Fail-closed CLI shim for the declaratively pinned UBS service generation (AK6924 / AK8189).
+set -eu
+
+self_path="$(/usr/bin/readlink -f -- "$0")"
+script_dir="${self_path%/*}"
+softwareco_root="${script_dir%/*}"
+pin_resolver="$softwareco_root/local/ubs_service/pin.py"
+
+if [ ! -f "$pin_resolver" ]; then
+	printf 'ubs-pin-shim: pinned UBS resolver missing: %s (fail closed; run ubs-promote bootstrap)\n' "$pin_resolver" >&2
+	exit 2
+fi
+
+pin_lines="$(/usr/bin/python3 -I "$pin_resolver" resolve --lines)" || {
+	printf 'ubs-pin-shim: cannot resolve pinned UBS generation via %s (fail closed; run ubs-promote bootstrap)\n' "$pin_resolver" >&2
+	exit 2
+}
+
+{
+	IFS= read -r ubs_bin || ubs_bin=""
+	IFS= read -r ubs_module_dir || ubs_module_dir=""
+	if IFS= read -r extra_line; then
+		printf 'ubs-pin-shim: unexpected extra output from pin resolver: %s\n' "$extra_line" >&2
+		exit 2
+	fi
+} <<EOF
+$pin_lines
+EOF
+
+if [ -z "$ubs_bin" ] || [ ! -x "$ubs_bin" ]; then
+	printf 'ubs-pin-shim: pinned scanner not executable: %s\n' "${ubs_bin:-<empty>}" >&2
+	exit 2
+fi
+
+if [ -z "$ubs_module_dir" ] || [ ! -d "$ubs_module_dir" ]; then
+	printf 'ubs-pin-shim: pinned module directory missing: %s\n' "${ubs_module_dir:-<empty>}" >&2
+	exit 2
+fi
+
+exec "$ubs_bin" "--module-dir=$ubs_module_dir" "$@"

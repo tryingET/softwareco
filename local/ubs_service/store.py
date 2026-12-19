@@ -118,18 +118,58 @@ def _doorbell_binary() -> Path | None:
     return None
 
 
-def notify_doorbell(entries: list[dict[str, object]], state_root: Path, alert_key: str, title: str, body: str) -> None:
+def notify_doorbell(
+    entries: list[dict[str, object]],
+    state_root: Path,
+    alert_key: str,
+    title: str,
+    body: str,
+    *,
+    cooldown_seconds: float | None = None,
+    dedup_prefix: str | None = None,
+    now: datetime | None = None,
+) -> bool:
     if os.environ.get("UBS_PROMOTE_DOORBELL", "1") == "0":
-        return
-    for row in reversed(entries):
-        if row.get("event") == "alert":
-            if row.get("alert_key") == alert_key:
-                return
+        return False
+    current = now or datetime.now(timezone.utc)
+    if cooldown_seconds is not None:
+        for row in reversed(entries):
+            if row.get("event") != "alert":
+                continue
+            rk = str(row.get("alert_key", ""))
+            matched = rk.startswith(dedup_prefix) if dedup_prefix is not None else rk == alert_key
+            if not matched:
+                continue
+            at_val = row.get("at")
+            if isinstance(at_val, str):
+                try:
+                    if (current - parse_utc(at_val)).total_seconds() < cooldown_seconds:
+                        return False
+                except ValueError:
+                    pass
             break
-    append_ledger(state_root, {"event": "alert", "alert_key": alert_key, "title": title, "body": body})
+    else:
+        for row in reversed(entries):
+            if row.get("event") != "alert":
+                continue
+            if str(row.get("alert_key", "")).startswith("staleness:"):
+                continue
+            if row.get("alert_key") == alert_key:
+                return False
+            break
+    rec: dict[str, object] = {
+        "event": "alert",
+        "alert_key": alert_key,
+        "title": title,
+        "body": body,
+    }
+    if now is not None:
+        rec["at"] = current.strftime("%Y-%m-%dT%H:%M:%SZ")
+    appended = append_ledger(state_root, rec)
+    entries.append(appended)
     bell = _doorbell_binary()
     if bell is None:
-        return
+        return True
     try:
         subprocess.run(
             [str(bell), "event", "--title", title, "--body", body],
@@ -141,6 +181,7 @@ def notify_doorbell(entries: list[dict[str, object]], state_root: Path, alert_ke
         )
     except OSError:
         pass
+    return True
 
 
 def git_out(repo_dir: Path, *args: str) -> str:
@@ -269,3 +310,135 @@ def write_pin_atomic(doc: dict[str, object], state_root: Path) -> pin_mod.Resolv
     os.replace(tmp_path, state_root / "pin.json")
     fsync_dir(state_root)
     return resolved
+
+
+def _remove_expired_generation(target: Path, generations_dir: Path) -> None:
+    """Make an expired, unreferenced generation archive writable and delete it safely."""
+    if not pin_mod.HEX40_RE.fullmatch(target.name) or target.parent != generations_dir:
+        raise StoreError(f"refusing to remove non-generation path: {target}")
+    st = target.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise StoreError(f"refusing to remove non-directory or symlink: {target}")
+    if os.path.realpath(target) != str(target):
+        raise StoreError(f"refusing to remove non-canonical path: {target}")
+    os.chmod(target, (st.st_mode | 0o700) & 0o777)
+    for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+        if not os.path.islink(root):
+            os.chmod(root, (os.lstat(root).st_mode | 0o700) & 0o777)
+        for dname in list(dirs):
+            dpath = os.path.join(root, dname)
+            dst = os.lstat(dpath).st_mode
+            if stat.S_ISLNK(dst):
+                dirs.remove(dname)
+            elif stat.S_ISDIR(dst):
+                os.chmod(dpath, (dst | 0o700) & 0o777)
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            fst = os.lstat(fpath).st_mode
+            if not stat.S_ISLNK(fst) and stat.S_ISREG(fst):
+                os.chmod(fpath, (fst | 0o200) & 0o777)
+    shutil.rmtree(target)
+
+
+def gc_generations(
+    state_root: Path,
+    *,
+    keep_recent: int = 5,
+    dry_run: bool = False,
+    mode: str = "manual",
+    record_empty: bool = True,
+) -> dict[str, object]:
+    """Bounded GC of expired unreferenced generation archives inside `<state_root>/generations/`.
+
+    Always retains: active pin commit, previous_commit, the `keep_recent` most recent
+    non-denylisted promoted/bootstrapped generations, and any pending approvable candidate
+    qualified against the live incumbent. Never modifies permissions on retained dirs.
+    """
+    if keep_recent < 0:
+        raise StoreError(f"keep_recent must be >= 0, got {keep_recent}")
+    active = pin_mod.resolve_pin(state_root=state_root)
+    pin_mod.assert_no_symlinks(state_root, kind="dir")
+    generations = state_root / "generations"
+    pin_mod.assert_no_symlinks(generations, kind="dir")
+
+    entries = read_ledger(state_root)
+    deny_commits, deny_trees = denylisted_sets(entries)
+
+    protected: set[str] = {active.commit}
+    if active.previous_commit:
+        protected.add(active.previous_commit)
+
+    recent_promoted: list[str] = []
+    for row in reversed(entries):
+        if row.get("event") not in ("promote", "bootstrap"):
+            continue
+        commit = row.get("commit")
+        if (
+            isinstance(commit, str)
+            and pin_mod.HEX40_RE.fullmatch(commit)
+            and commit not in deny_commits
+            and commit not in recent_promoted
+        ):
+            recent_promoted.append(commit)
+            if len(recent_promoted) >= keep_recent:
+                break
+    protected.update(recent_promoted)
+
+    for row in entries:
+        if (
+            row.get("event") == "qualify"
+            and row.get("verdict") in ("PASS", "PASS_WITH_FINDING_DIFF")
+            and row.get("incumbent_commit") == active.commit
+        ):
+            commit = row.get("commit")
+            tree_sha = str(row.get("tree_sha256", ""))
+            if (
+                isinstance(commit, str)
+                and pin_mod.HEX40_RE.fullmatch(commit)
+                and commit not in deny_commits
+                and tree_sha not in deny_trees
+            ):
+                protected.add(commit)
+
+    kept: list[str] = []
+    removed: list[str] = []
+    skipped: list[str] = []
+    for entry in sorted(generations.iterdir(), key=lambda p: p.name):
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if not pin_mod.HEX40_RE.fullmatch(entry.name) or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            skipped.append(entry.name)
+            continue
+        if entry.name in protected:
+            kept.append(entry.name)
+            continue
+        if not dry_run:
+            _remove_expired_generation(entry, generations)
+        removed.append(entry.name)
+
+    if removed and not dry_run:
+        fsync_dir(generations)
+
+    if not dry_run and (record_empty or removed):
+        append_ledger(state_root, {
+            "event": "gc",
+            "mode": mode,
+            "keep_recent": keep_recent,
+            "kept": kept,
+            "removed": removed,
+            "skipped": skipped,
+        })
+
+    return {
+        "mode": mode,
+        "dry_run": dry_run,
+        "keep_recent": keep_recent,
+        "active_commit": active.commit,
+        "previous_commit": active.previous_commit,
+        "protected": sorted(protected),
+        "kept": kept,
+        "removed": removed,
+        "skipped": skipped,
+    }

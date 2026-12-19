@@ -382,3 +382,50 @@ def _run_wrapper_smoke(
         checks.append({"case": "one_byte_tamper_refused", "ok": tamper_refused})
 
     return {"ok": all(c["ok"] for c in checks), "checks": checks}
+
+
+def evaluate_candidate(
+    incumbent: pin_mod.ResolvedPin,
+    gen: dict[str, str],
+    *,
+    owner_root: Path,
+    state_root: Path,
+    sentinels_path: Path,
+    scratch_root: Path,
+    full_suite: bool,
+    skip_canary: bool,
+    canary_repos: list[Path] | None,
+    canary_timeout: int,
+) -> tuple[str, str, dict[str, object], dict[str, object] | None, dict[str, object] | None]:
+    gen_dir = Path(gen["generation_dir"])
+    g1 = run_sentinels(gen_dir, gen["ubs_sha256"], manifest_path=sentinels_path, scratch_root=scratch_root)
+    if not g1["ok"]:
+        return "REGRESSION", "gate1_sentinels_failed", g1, None, None
+    g2 = run_integrity_and_suite(
+        gen_dir, gen["tree_sha256"], full_suite=full_suite, scratch_root=scratch_root
+    )
+    if not g2["ok"]:
+        return "REGRESSION", "gate2_integrity_or_suite_failed", g1, g2, None
+    report_path = state_root / "reports" / f"canary-{gen['commit'][:12]}-{incumbent.commit[:12]}.json"
+    g3 = run_canary_and_smoke(
+        incumbent.scanner,
+        incumbent.ubs_sha256,
+        gen_dir,
+        gen["ubs_sha256"],
+        owner_root=owner_root,
+        report_path=report_path,
+        scratch_root=scratch_root,
+        skip_canary=skip_canary,
+        canary_repos=canary_repos,
+        canary_timeout=canary_timeout,
+    )
+    if g3.get("infra_error"):
+        return "INFRA_ERROR", "gate3_canary_setup_error", g1, g2, g3
+    if not g3["ok"]:
+        return "REGRESSION", "gate3_canary_or_smoke_failed", g1, g2, g3
+    canary = g3["canary"]
+    dropped = int(canary.get("criticals_dropped", 0))
+    added = int(canary.get("criticals_added", 0))
+    if dropped > 0 or added > 0:
+        return "PASS_WITH_FINDING_DIFF", f"criticals_dropped={dropped},criticals_added={added}", g1, g2, g3
+    return "PASS", "all_gates_green", g1, g2, g3
