@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly UBS service qualification and auto-promotion timer (AK6924)
+
+[Timer]
+OnCalendar=*-*-* 05:15:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=ubs-autopromote.service
+
+[Install]
+WantedBy=timers.target

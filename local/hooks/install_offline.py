@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Install the qualified AK7597 chain in ONE allowed repository's Git metadata."""
+"""Install the qualified AK7597 / AK8189 chain in ONE allowed repository's Git metadata."""
 from pathlib import Path
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shlex
@@ -13,6 +14,10 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 OWNER = HERE.parents[1]
 PROTOCOL = "softwareco-offline-index-v1"
+PIN_PROTOCOL = "ubs-service-pin/v1"
+GIT_BIN = "/usr/bin/git"
+UNSHARE_BIN = "/usr/bin/unshare"
+PYTHON_BIN = "/usr/bin/python3"
 ROOT_CONTRACTS = {
     ".githooks/pre-commit": "84032adb16acd572fce7ad9055b03d2768113d671767fb1bf78e8f1188b0eee4",
     "local/githooks/pre-commit": "c6a3c78596dcb57baea465b6e9af0882a69e7dcc558853c9c65b3e7478a04ecd",
@@ -22,14 +27,24 @@ ROOT_CONTRACTS = {
 def git(root, *args, input=None):
     # Installer must target the named repository even when called inside a hook.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return subprocess.check_output(["git", "--no-lazy-fetch", "-C", str(root), *args], env=env, input=input)
+    return subprocess.check_output([GIT_BIN, "--no-lazy-fetch", "-C", str(root), *args], env=env, input=input)
 
 
 def sha(path):
     path = Path(path)
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink() or any(p.is_symlink() for p in path.parents) or not path.is_file():
         raise RuntimeError(f"required regular source missing or symlinked: {path}")
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_pin_module(pin_path):
+    spec = importlib.util.spec_from_file_location("_ubs_service_pin_install", str(pin_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load trusted pin module: {pin_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def index_file(root, rel):
@@ -70,24 +85,38 @@ def atomic(path, data, executable=False):
 
 
 def install(args):
+    # AK8189 D3: derive allowed workspace scope strictly from this qualified shared source
+    # (`OWNER`), never from install-time `$HOME` (a fake HOME with symlinks cannot widen scope).
+    if OWNER.is_symlink() or any(p.is_symlink() for p in OWNER.parents):
+        raise RuntimeError(f"refusing symlinked shared source root: {OWNER}")
     root = Path(git(args.repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()).resolve()
-    workspace = Path.home() / "ai-society/softwareco"
-    allowed = [workspace, *(workspace / "owned" / name for name in
-                            ("dep-viz", "dep-diet", "dep-surgeon", "dep-redteam"))]
-    if common not in [(path / ".git").resolve() for path in allowed]:
+    allowed_repos = [OWNER, *(OWNER / "owned" / name for name in
+                              ("dep-viz", "dep-diet", "dep-surgeon", "dep-redteam"))]
+    allowed_commons = []
+    for candidate in allowed_repos:
+        git_meta = candidate / ".git"
+        if not git_meta.exists() or candidate.is_symlink() or git_meta.is_symlink():
+            continue
+        allowed_commons.append(git_meta.resolve())
+    if common not in allowed_commons:
         raise RuntimeError("target is outside exact AK7597 root/four-repository adoption scope")
-    if args.mode == "softwareco" and common != (workspace / ".git").resolve():
+    if args.mode == "softwareco" and common != (OWNER / ".git").resolve():
         raise RuntimeError("Softwareco native mode is root-only")
+
     runner = HERE / "offline_commit.py"
+    pin_module_path = OWNER / "local/ubs_service/pin.py"
     ubs = OWNER / "scripts/ubs-staged.sh"
-    scanner = workspace / "contrib/ultimate_bug_scanner-local/ubs"
-    hashes = {str(path): sha(path) for path in (Path(__file__).resolve(), runner, ubs)}
-    if not os.access(ubs, os.X_OK) or not os.access(scanner, os.X_OK):
-        raise RuntimeError("real UBS service executable or staged wrapper unavailable")
-    scanner_sha = sha(scanner)
+    hashes = {str(path): sha(path) for path in (Path(__file__).resolve(), runner, pin_module_path, ubs)}
+    if not os.access(ubs, os.X_OK):
+        raise RuntimeError("real UBS staged wrapper unavailable")
+
+    # Verify the live declarative UBS service pin before installing (AK6924 / AK8189).
+    pin_mod = load_pin_module(pin_module_path)
+    resolved_pin = pin_mod.resolve_pin()
+
     # Refuse before changing any config if this host cannot enforce offline use.
-    subprocess.run(["unshare", "--user", "--map-current-user", "--net", "--", sys.executable,
+    subprocess.run([UNSHARE_BIN, "--user", "--map-current-user", "--net", "--", PYTHON_BIN,
                     "-c", "import socket; assert all(n == 'lo' for _, n in socket.if_nameindex())"], check=True)
     git(root, "merge-base", "HEAD", args.base_ref)
     smoke_sha = hashlib.sha256(index_file(root, "scripts/ci/smoke.sh")).hexdigest()
@@ -101,7 +130,7 @@ def install(args):
     destination = common / "softwareco-offline-hooks-v1"
     if destination.is_symlink():
         raise RuntimeError("refusing symlinked managed hook directory")
-    existing = subprocess.run(["git", "-C", str(root), "config", "--get", "core.hooksPath"],
+    existing = subprocess.run([GIT_BIN, "-C", str(root), "config", "--get", "core.hooksPath"],
                               capture_output=True, text=True,
                               env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
     if existing.returncode not in (0, 1):
@@ -109,28 +138,22 @@ def install(args):
     prior = existing.stdout.strip()
     if prior not in ("", ".githooks", ".git/ubs-chain-hooks", str(destination)):
         raise RuntimeError(f"unrecognized prior hooksPath; preserve and seek owner disposition: {prior}")
-    worktree_config = subprocess.run(["git", "-C", str(root), "config", "--bool", "--get", "extensions.worktreeConfig"],
+    worktree_config = subprocess.run([GIT_BIN, "-C", str(root), "config", "--bool", "--get", "extensions.worktreeConfig"],
                                      capture_output=True, text=True,
                                      env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
-    # NUL-separated so no path can forge a "prunable" line. A prunable entry has no checkout
-    # at its recorded path; it may still be a live worktree that was moved, so activation is
-    # verified for its administrative directory after installation (below).
     worktrees = []
     for block in git(root, "worktree", "list", "--porcelain", "-z").decode().split("\0\0"):
         fields = [field for field in block.split("\0") if field]
-        # A checkout that is absent (moved, deleted, or a locked worktree on unmounted media)
-        # cannot be entered; its administrative directory is verified after installation.
         if (fields and fields[0].startswith("worktree ") and not any(f.startswith("prunable") for f in fields)
                 and Path(fields[0][9:]).is_dir()):
             worktrees.append(Path(fields[0][9:]))
     if worktree_config.stdout.strip() == "true":
         for worktree in worktrees:
-            override = subprocess.run(["git", "-C", str(worktree), "config", "--worktree", "--get", "core.hooksPath"],
+            override = subprocess.run([GIT_BIN, "-C", str(worktree), "config", "--worktree", "--get", "core.hooksPath"],
                                       capture_output=True, text=True,
                                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
             if override.returncode not in (0, 1) or (override.returncode == 0 and override.stdout.strip() != str(destination)):
                 raise RuntimeError(f"conflicting worktree hooks override; owner disposition required: {worktree}")
-    # Preserve every hook obligation; refuse an unmodeled hook instead of losing it.
     prior_dir = common / "ubs-chain-hooks" if prior == ".git/ubs-chain-hooks" else root / (prior or str(common / "hooks"))
     if prior != str(destination) and prior_dir.is_dir():
         extras = [p.name for p in prior_dir.iterdir()
@@ -141,7 +164,7 @@ def install(args):
         raise RuntimeError("unknown default pre-commit obligation; owner integration required")
     if prior == ".git/ubs-chain-hooks" and (prior_dir / "pre-commit").exists():
         canonical = common.parent
-        original_ubs = workspace / "scripts/ubs-staged.sh"
+        original_ubs = OWNER / "scripts/ubs-staged.sh"
         old = (f'#!/usr/bin/env sh\nset -eu\n"{original_ubs}" || exit $?\n'
                f'if [ -x "{canonical}/.githooks/pre-commit" ]; then\n'
                f'  exec "{canonical}/.githooks/pre-commit"\nfi\nexit 0\n')
@@ -158,32 +181,32 @@ def install(args):
                 and prior_push.resolve() == canonical_push.resolve()
                 and prior_push.read_bytes() == prepush.read_bytes()):
             raise RuntimeError("non-native existing pre-push requires owner integration")
+
+    # AK8189 D3 + AK6924: no mutable scanner path or digest in per-repo config.json.
+    # offline_commit.py resolves the pinned generation once from trusted pin.py.
     metadata = {
-        "protocol": PROTOCOL, "common_dir": str(common), "base_ref": args.base_ref,
-        "native_mode": args.mode, "native_sha256": smoke_sha, "native_hook_sha256": native_hook_sha,
-        "ubs_staged": str(ubs), "scanner": str(scanner), "scanner_sha256": scanner_sha,
-        "source_hashes": hashes, "root_contracts": ROOT_CONTRACTS if args.mode == "softwareco" else {},
+        "protocol": PROTOCOL, "pin_protocol": PIN_PROTOCOL, "common_dir": str(common),
+        "base_ref": args.base_ref, "native_mode": args.mode,
+        "native_sha256": smoke_sha, "native_hook_sha256": native_hook_sha,
+        "ubs_staged": str(ubs), "source_hashes": hashes,
+        "root_contracts": ROOT_CONTRACTS if args.mode == "softwareco" else {},
         "preserve_pre_push": preserve_push,
     }
     destination.mkdir(mode=0o700, exist_ok=True)
     config = destination / "config.json"
     # -I: PYTHON* variables and the runner's directory cannot inject modules (AK7597 D1).
-    hook = ("#!/bin/sh\nset -eu\nexec " + shlex.quote(sys.executable) + " -I " +
+    hook = ("#!/bin/sh\nset -eu\nexec " + shlex.quote(PYTHON_BIN) + " -I " +
             shlex.quote(str(runner)) + " " + shlex.quote(str(config)) + "\n")
     atomic(config, (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode())
     atomic(destination / "pre-commit", hook.encode(), True)
     if preserve_push:
-        push = ('#!/bin/sh\nset -eu\nroot="$(git rev-parse --show-toplevel)"\n'
+        push = (f'#!/bin/sh\nset -eu\nroot="$({GIT_BIN} rev-parse --show-toplevel)"\n'
                 'test -x "$root/.githooks/pre-push" || exit 2\n'
                 'exec "$root/.githooks/pre-push" "$@"\n')
         atomic(destination / "pre-push", push.encode(), True)
     elif (destination / "pre-push").exists():
         raise RuntimeError("prior installed pre-push obligation cannot be removed implicitly")
     git(root, "config", "--local", "core.hooksPath", str(destination))
-    # Verify activation through Git's own resolution (includes, worktree config, a masked
-    # extension) for every live worktree and every administrative worktree directory,
-    # including prunable ones whose checkout may have moved. On a mismatch, restore the
-    # prior configuration before refusing.
     try:
         expected = destination / "pre-commit"
         for worktree in worktrees:
@@ -192,7 +215,7 @@ def install(args):
                 raise RuntimeError(f"Git hook discovery did not activate qualified chain: {worktree}")
         for admin in sorted(p for p in (common / "worktrees").glob("*") if (p / "commondir").is_file()):
             discovered = subprocess.check_output(
-                ["git", "--no-lazy-fetch", f"--git-dir={admin}", "rev-parse", "--path-format=absolute",
+                [GIT_BIN, "--no-lazy-fetch", f"--git-dir={admin}", "rev-parse", "--path-format=absolute",
                  "--git-path", "hooks/pre-commit"],
                 env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
             if Path(os.fsdecode(discovered.strip())) != expected:
@@ -203,15 +226,15 @@ def install(args):
         else:
             git(root, "config", "--local", "--unset", "core.hooksPath")
         raise
-    print(json.dumps({"protocol": PROTOCOL, "hooks_path": str(destination),
+    print(json.dumps({"protocol": PROTOCOL, "pin_protocol": PIN_PROTOCOL, "hooks_path": str(destination),
                       "config_sha256": sha(config), "source_hashes": hashes,
-                      "scanner_sha256": scanner_sha, "native_sha256": smoke_sha,
-                      "native_hook_sha256": native_hook_sha,
+                      "live_pin_commit": resolved_pin.commit, "live_pin_ubs_sha256": resolved_pin.ubs_sha256,
+                      "native_sha256": smoke_sha, "native_hook_sha256": native_hook_sha,
                       "worktree": str(root)}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Install qualified offline commit hooks in one allowed repo.")
     parser.add_argument("--repo", required=True)
     parser.add_argument("--mode", choices=("native-v1", "softwareco"), required=True)
     parser.add_argument("--native-sha256")

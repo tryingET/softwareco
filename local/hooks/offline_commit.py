@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""AK7597: real UBS first, then explicit native checks of the exact index, offline."""
+"""AK7597 / AK8189: pinned UBS first, then explicit native checks of the exact index, offline."""
 from pathlib import Path
 import hashlib
+import importlib.util
 import json
 import os
 import socket
@@ -11,6 +12,14 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+OWNER = HERE.parents[1]
+PIN_PROTOCOL = "ubs-service-pin/v1"
+
+# AK8189 D3: pin absolute system tool paths before any hash check so caller PATH cannot substitute them.
+GIT_BIN = "/usr/bin/git"
+UNSHARE_BIN = "/usr/bin/unshare"
+SH_BIN = "/bin/sh"
+PYTHON_BIN = "/usr/bin/python3"
 
 
 def sha(path):
@@ -24,7 +33,7 @@ GIT_LOCATION_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DI
                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
                     "GIT_DISCOVERY_ACROSS_FILESYSTEM"}
 # Every git call disables the filesystem monitor: its command would run inside index reads.
-GIT = ["git", "--no-lazy-fetch", "-c", "core.fsmonitor=false"]
+GIT = [GIT_BIN, "--no-lazy-fetch", "-c", "core.fsmonitor=false"]
 
 
 def origin_env():
@@ -46,8 +55,7 @@ def git(root, *args, env=None):
 # Only these inherited variables reach UBS and the native checks. Everything else from
 # the committer's environment (UBS_*, BASH_ENV/ENV, PYTHON*, NODE_OPTIONS, LD_*, agent
 # sockets, CI knobs, GIT_*) could weaken or redirect a check, so it is dropped. PATH is
-# not inherited at all: main() pins it, because UBS resolves its language modules from
-# PATH first and the runner itself resolves git and unshare (inspection F2).
+# not inherited at all: main() pins it to SAFE_PATH.
 SAFE_PATH = "/usr/bin:/bin"
 ALLOWED_ENV = {"PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LANGUAGE", "TERM", "TZ"}
 
@@ -65,6 +73,16 @@ def regular(path):
     if path.is_symlink() or any(p.is_symlink() for p in path.parents) or not path.is_file():
         raise RuntimeError(f"required regular file missing or symlinked: {path}")
     return path
+
+
+def load_pin_module(pin_path):
+    spec = importlib.util.spec_from_file_location("_ubs_service_pin_runtime", str(pin_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load trusted pin module: {pin_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def capture_index(root, env):
@@ -134,31 +152,54 @@ def main(config):
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     config = Path(config).resolve()
     meta = json.loads(regular(config).read_text())
-    if meta["protocol"] != "softwareco-offline-index-v1":
+    if meta.get("protocol") != "softwareco-offline-index-v1":
         raise RuntimeError("unsupported installed hook protocol")
+    if meta.get("pin_protocol") != PIN_PROTOCOL:
+        raise RuntimeError("stale installed hook config: reinstall with install_offline.py for ubs-service-pin/v1")
+    if "scanner" in meta or "scanner_sha256" in meta:
+        raise RuntimeError("per-repo scanner override in config.json is refused (AK8189)")
+
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
     if common != Path(meta["common_dir"]):
         raise RuntimeError("installed hook belongs to a different repository")
-    for path, expected in meta["source_hashes"].items():
+
+    # AK8189 D3: enforce the exact fixed shared source set relative to OWNER; config.json
+    # cannot drop a pinned source file or substitute an alternate wrapper or pin resolver.
+    staged_wrapper = regular(OWNER / "scripts/ubs-staged.sh")
+    pin_module_path = regular(OWNER / "local/ubs_service/pin.py")
+    expected_sources = {
+        str(regular(OWNER / "local/hooks/install_offline.py")),
+        str(regular(OWNER / "local/hooks/offline_commit.py")),
+        str(pin_module_path),
+        str(staged_wrapper),
+    }
+    source_hashes = meta.get("source_hashes")
+    if str(staged_wrapper) != meta.get("ubs_staged"):
+        raise RuntimeError("UBS wrapper must be the qualified shared source's fixed entrypoint")
+    if not isinstance(source_hashes, dict) or set(source_hashes.keys()) != expected_sources:
+        raise RuntimeError("qualified hook source_hashes must match the fixed shared source set")
+    for path, expected in source_hashes.items():
         if sha(regular(path)) != expected:
             raise RuntimeError(f"qualified hook source drift: {path}")
-    staged_wrapper = regular(HERE.parents[1] / "scripts/ubs-staged.sh")
-    if str(staged_wrapper) != meta["ubs_staged"] or str(staged_wrapper) not in meta["source_hashes"]:
-        raise RuntimeError("UBS wrapper must be the qualified shared source's fixed entrypoint")
-    if sha(regular(meta["scanner"])) != meta["scanner_sha256"]:
-        raise RuntimeError("qualified UBS executable changed; re-qualify before reinstall")
+
+    # Resolve the pinned UBS generation ONCE from the fixed passwd-anchored state root
+    # (immune to fake $HOME, env overrides, and per-repo config.json tampering).
+    pin_mod = load_pin_module(pin_module_path)
+    resolved_pin = pin_mod.resolve_pin()
+
     # Never trust an environment boolean as evidence of isolation. Compare actual
     # network namespace identities across the re-exec; failure is a hard refusal.
     previous = os.environ.get("SOFTWARECO_HOOK_PARENT_NETNS")
     current = os.readlink("/proc/self/ns/net")
     if previous is None:
         env = dict(os.environ, SOFTWARECO_HOOK_PARENT_NETNS=current)
-        os.execvpe("unshare", ["unshare", "--user", "--map-current-user", "--net", "--",
-                              sys.executable, "-I", str(Path(__file__).resolve()), str(config)], env)
+        os.execvpe(UNSHARE_BIN, [UNSHARE_BIN, "--user", "--map-current-user", "--net", "--",
+                                 PYTHON_BIN, "-I", str(Path(__file__).resolve()), str(config)], env)
     if (not previous.startswith("net:[") or not previous.endswith("]") or not previous[5:-1].isdigit()
             or current == previous or any(name != "lo" for _, name in socket.if_nameindex())):
         raise RuntimeError("external-network isolation was not established")
+
     # Origin repository reads: location variables only (see origin_env).
     env = origin_env()
     # Capture the real index, including Git's per-commit GIT_INDEX_FILE.
@@ -166,21 +207,21 @@ def main(config):
     tree, index_bytes = capture_index(root, env)
     head = git(root, "rev-parse", "--verify", "HEAD^{commit}", env=env)
     base = git(root, "merge-base", head, meta["base_ref"], env=env)
-    print(f"offline-hook: UBS first; candidate-index={tree}; base={base}; netns isolated", flush=True)
+    print(f"offline-hook: UBS first (pin={resolved_pin.commit[:12]}); candidate-index={tree}; "
+          f"base={base}; netns isolated", flush=True)
     scratch = os.environ.get("TMPDIR")
     if not scratch or not Path(scratch).is_dir():
         raise RuntimeError("TMPDIR must name an existing scratch directory")
     with tempfile.TemporaryDirectory(prefix="offline-index-", dir=scratch) as work:
         snapshot = Path(work)
         isolated = clean_env()
-        isolated.update(UBS_BIN=meta["scanner"], UBS_NO_AUTO_UPDATE="1", UBS_NO_CACHE="1", UV_OFFLINE="1",
+        # Explicit scrubbed environment: NO UBS_BIN / UBS_ALLOW_NO_SCAN / UBS_ENABLE_AUTO_UPDATE.
+        isolated.update(UBS_NO_AUTO_UPDATE="1", UBS_NO_CACHE="1", UV_OFFLINE="1",
                         UV_NO_SYNC="1", PIP_NO_INDEX="1", npm_config_offline="true",
                         CARGO_NET_OFFLINE="true", PYTHONDONTWRITEBYTECODE="1",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1",
                         GIT_NO_REPLACE_OBJECTS="1")
-        subprocess.run(["git", "init", "-q", str(snapshot)], env=isolated, check=True)
-        # Object reads only: do not clone/fetch, modify refs in the consumer, or
-        # borrow its index. The snapshot is deliberately a standalone Git repo.
+        subprocess.run([GIT_BIN, "init", "-q", str(snapshot)], env=isolated, check=True)
         objects = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects", env=env))
         if "\n" in str(objects):
             raise RuntimeError("object-directory newline cannot be represented safely")
@@ -188,9 +229,12 @@ def main(config):
         git(snapshot, "update-ref", "HEAD", head, env=isolated)
         git(snapshot, "read-tree", tree, env=isolated)
         materialize(root, tree, snapshot, env)
-        # Only this shared source's fixed, qualified shell wrapper may execute;
-        # metadata cannot select an alternate executable or interpreter source.
-        subprocess.run([str(staged_wrapper)], cwd=snapshot, env=isolated, check=True)
+        # Pass the verified scanner and module dir via explicit argv (never UBS_BIN env).
+        subprocess.run(
+            [SH_BIN, str(staged_wrapper), "--scanner", str(resolved_pin.scanner),
+             "--module-dir", str(resolved_pin.module_dir)],
+            cwd=snapshot, env=isolated, check=True,
+        )
         if capture_index(root, env) != (tree, index_bytes) or git(root, "rev-parse", "HEAD", env=env) != head:
             raise RuntimeError("HEAD/index changed during UBS; refusing stale candidate")
         mode = meta["native_mode"]
@@ -202,16 +246,12 @@ def main(config):
             subprocess.run(["./.githooks/pre-commit", "--base-ref", base],
                            cwd=snapshot, env=isolated, check=True)
         elif mode == "softwareco":
-            # Root's own protected-path obligation covers the candidate tree,
-            # including gitlinks hidden by indexed .gitmodules ignore settings.
             protected = subprocess.run([*GIT, "diff", "--no-ext-diff",
                                         "--no-textconv", "--no-renames", "--ignore-submodules=none",
                                         "--quiet", base, tree, "--", ":(top,literal)docs/_core"],
                                        cwd=snapshot, env=isolated)
             if protected.returncode != 0:
                 raise RuntimeError("Softwareco protected docs/_core candidate change or diff failure")
-            # The original local pre-commit contains only UBS, already run first.
-            # Refuse added native obligations instead of silently omitting them.
             for rel, expected in meta["root_contracts"].items():
                 if sha(regular(snapshot / rel)) != expected:
                     raise RuntimeError(f"Softwareco native entry contract changed: {rel}")

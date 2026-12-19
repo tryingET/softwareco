@@ -146,19 +146,33 @@ class UbsAdoptionCanaryFeature(unittest.TestCase):
         # because a solver that stops early also loses findings (AK6781)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         dropped = [row["criticals_dropped"] for row in self.report["scans"] if row["lang"] == "js"]
+        added = [row["criticals_added"] for row in self.report["scans"] if row["lang"] == "js"]
         self.assertEqual(dropped, [2])
+        self.assertEqual(added, [0])
         self.assertIn("dropped", result.stdout)
+        self.assertEqual(len(self.report["incumbent_sha256"]), 64)
+        self.assertEqual(len(self.report["candidate_sha256"]), 64)
+
+    def test_added_criticals_are_reported_as_set_difference(self) -> None:
+        result = self.run_canary(STUB_incumbent_CRITICAL="1", STUB_candidate_CRITICAL="3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        added = [row["criticals_added"] for row in self.report["scans"] if row["lang"] == "js"]
+        dropped = [row["criticals_dropped"] for row in self.report["scans"] if row["lang"] == "js"]
+        self.assertEqual(added, [2])
+        self.assertEqual(dropped, [0])
+        self.assertIn("added", result.stdout)
 
     def test_only_repos_whose_pre_commit_runs_the_service_scanner_are_scanned(self) -> None:
-        # Given a second repo without a UBS hook and a third that runs the service worktree directly
+        # Given a second repo without a UBS hook, one running the legacy marker, and one using quality-gate.sh
         self.make_repo("unhooked", hook=None)
         self.make_repo("gate", hook="UBS=$HOME/softwareco/contrib/ultimate_bug_scanner-local/ubs\n")
+        self.make_repo("workstation_like", hook="bash ./scripts/quality-gate.sh pre-commit\n")
         # When the canary discovers consumers
         result = self.run_canary()
         # Then only the hooked repos are scanned
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         repos = sorted({Path(row["repo"]).name for row in self.report["scans"]})
-        self.assertEqual(repos, ["consumer", "gate"])
+        self.assertEqual(repos, ["consumer", "gate", "workstation_like"])
 
     def assert_setup_error(self, result: subprocess.CompletedProcess, diagnostic: str) -> None:
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

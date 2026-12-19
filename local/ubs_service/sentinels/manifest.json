@@ -1,0 +1,47 @@
+{
+  "schema": "ubs-service-sentinels/v1",
+  "cases": [
+    {
+      "name": "issue-224-python-generator-predicate-clean",
+      "filename": "parser_token_compare_clean.py",
+      "lang": "python",
+      "expected_exit": 0,
+      "expected_status": "ok",
+      "content": "\"\"\"Clean generator predicate regression sentinel (upstream #224 / AK10544).\"\"\"\n\n\ndef map_key_present(key, keys):\n    return any(entry == key for entry in keys)\n"
+    },
+    {
+      "name": "issue-251-python-argparse-dunder-doc",
+      "filename": "cli_dunder_doc.py",
+      "lang": "python",
+      "expected_exit": 0,
+      "expected_status": "ok",
+      "content": "\"\"\"Sample CLI docstring sentinel (upstream #251).\"\"\"\nimport argparse\nimport http.client\n\n\ndef main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\"--host\", default=\"127.0.0.1\")\n    args = parser.parse_args()\n    conn = http.client.HTTPConnection(args.host, 80, timeout=3)\n    conn.request(\"GET\", \"/health\")\n"
+    },
+    {
+      "name": "ak7525-js-nested-finalizers-taint",
+      "filename": "nested_finalizers.mjs",
+      "lang": "js",
+      "expected_exit": 1,
+      "expected_status": "ok",
+      "min_critical": 1,
+      "content": "function run(req, shell, work, done) {\n  try { try { try { try { try { work(); work(); work(); work(); work(); work(); work(); } finally { done(); done(); done(); done(); done(); done(); done(); } } finally { done(); done(); done(); done(); done(); done(); done(); } } finally { done(); done(); done(); done(); done(); done(); done(); } } finally { done(); done(); done(); done(); done(); done(); done(); } } finally { done(); done(); done(); done(); done(); done(); done(); }\n  shell.exec(req.query.cmd);\n}\nexport { run };\n"
+    },
+    {
+      "name": "positive-control-python-eval-critical",
+      "filename": "known_buggy.py",
+      "lang": "python",
+      "expected_exit": 1,
+      "expected_status": "ok",
+      "min_critical": 1,
+      "content": "def load_untrusted(payload):\n    return eval(payload)\n"
+    },
+    {
+      "name": "no-supported-languages-docs-only",
+      "filename": "notes.md",
+      "lang": null,
+      "expected_exit": 3,
+      "no_supported_languages": true,
+      "content": "# Documentation only\n\nNo scannable source files here.\n"
+    }
+  ]
+}

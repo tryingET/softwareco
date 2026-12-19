@@ -30,9 +30,14 @@ This is not a fleet rollout, hook exemption, or security clearance.
    configuration (`GIT_CONFIG_*`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH`,
    `~/.gitconfig`, including config-defined hooks such as `post-index-change`) cannot
    run commands during the index reads. The repository's own `.git/config` remains a
-   trusted boundary, like its hooks configuration. It resolves the actual worktree through Git and
-   verifies installed source hashes and the real UBS service executable hash. The
-   network-namespace re-exec keeps `-I`.
+   trusted boundary, like its hooks configuration. It resolves the actual worktree through Git,
+   verifies installed shared source hashes (including `local/ubs_service/pin.py` and
+   `scripts/ubs-staged.sh`) relative to the fixed shared `OWNER` root (never install-time
+   `$HOME`), refuses any per-repo `scanner` or `scanner_sha256` override in `config.json`, and
+   resolves the declaratively pinned UBS generation once from `~/.local/state/ubs-service/pin.json`
+   (anchored via `pwd.getpwuid`, verifying the `ubs` SHA-256 and rejecting symlinks; AK6924 /
+   AK8189 D3). All system executables (`git`, `unshare`, `sh`, `python3`) are invoked by absolute
+   `/usr/bin` or `/bin` path before any hash check. The network-namespace re-exec keeps `-I`.
    Relative index selection follows Git's repository context, not a path inferred
    by concatenating the shell cwd. Tests compare the captured tree against Git's
    original-context `write-tree`, including explicit Git directory/worktree bindings.
@@ -56,8 +61,11 @@ This is not a fleet rollout, hook exemption, or security clearance.
    (AK7597 inspections, 2026-11-01/02). Tools the checks need must therefore live in
    `/usr/bin` or `/bin`. No origin index, ref, or worktree is used as the native
    context; replacement refs cannot substitute candidate bytes.
-5. The real `scripts/ubs-staged.sh` runs **first in that snapshot**, using the real
-   service scanner. Thus both source bytes and `.ubsignore` come from the index.
+5. The real `scripts/ubs-staged.sh` runs **first in that snapshot**, receiving the verified
+   pinned scanner and its bundled `modules/` directory via explicit `--scanner` / `--module-dir`
+   arguments (never `UBS_BIN` env). Thus both source bytes and `.ubsignore` come from the index,
+   and upstream syncs in `contrib/ultimate_bug_scanner` cannot drift or break live hooks until
+   explicitly promoted via `scripts/ubs-promote`.
    When the staged scan fails, the wrapper may compare per-file critical counts with
    HEAD's versions only if the staged rescan is complete (exit 0/1, `status` ok, no
    failed module) and itself shows a critical finding; otherwise it keeps the

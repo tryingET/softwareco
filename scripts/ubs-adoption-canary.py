@@ -22,6 +22,8 @@ Runbook: docs/project/2026-10-07-ubs-service-adoption-gate.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -39,8 +41,34 @@ LANGS = {
 }
 HOOK_FILES = (".git/hooks/pre-commit", ".git/ubs-chain-hooks/pre-commit", ".githooks/pre-commit",
               "scripts/git/hooks/pre-commit", "scripts/quality-gate.sh")
-HOOK_MARKERS = ("ubs-staged", "ultimate_bug_scanner-local")
+HOOK_MARKERS = ("ubs-staged", "ubs_service", "quality-gate.sh", "ultimate_bug_scanner-local")
 SKIP_DIRS = {"node_modules", ".worktrees", ".venv", ".git", "dist", "target"}
+
+
+def _default_incumbent() -> str:
+    pin_file = Path(__file__).resolve().parents[1] / "local" / "ubs_service" / "pin.py"
+    if pin_file.is_file():
+        spec = importlib.util.spec_from_file_location("_ubs_canary_pin", str(pin_file))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            try:
+                return str(mod.resolve_pin().scanner)
+            except Exception:
+                pass
+    return str(Path.home() / "ai-society/softwareco/contrib/ultimate_bug_scanner-local/ubs")
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class SetupError(Exception):
@@ -119,11 +147,16 @@ def stage(repo: Path, paths: list[str], target: Path) -> None:
 def scan(ubs: str, lang: str, files: Path, timeout: float) -> dict:
     cache = files.parent / f"cache-{Path(ubs).name}"
     cache.mkdir(exist_ok=True)
-    env = {**os.environ, "UBS_NO_CACHE": "1", "XDG_CACHE_HOME": str(cache)}
+    env = {**os.environ, "UBS_NO_CACHE": "1", "UBS_NO_AUTO_UPDATE": "1",
+           "PYTHONDONTWRITEBYTECODE": "1", "XDG_CACHE_HOME": str(cache)}
+    cmd = [ubs]
+    bundled_modules = Path(ubs).resolve().parent / "modules"
+    if bundled_modules.is_dir():
+        cmd.append(f"--module-dir={bundled_modules}")
+    cmd.extend(["--ci", "--no-cargo", f"--only={lang}", "--format=json", "."])
     started = time.monotonic()
     try:
-        result = subprocess.run([ubs, "--ci", "--no-cargo", f"--only={lang}", "--format=json", "."],
-                                cwd=files, env=env, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, cwd=files, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"finished": False, "seconds": round(time.monotonic() - started, 2)}
     seconds = round(time.monotonic() - started, 2)
@@ -175,6 +208,8 @@ def run(args: argparse.Namespace, report: dict) -> None:
     for ubs in (args.incumbent, args.candidate):
         if not os.access(ubs, os.X_OK):
             raise SetupError(f"not executable: {ubs}")
+    report["incumbent_sha256"] = _sha256_file(args.incumbent)
+    report["candidate_sha256"] = _sha256_file(args.candidate)
     langs = [lang for lang in args.langs.split(",") if lang]
     if not langs:
         raise SetupError("--langs must select at least one language")
@@ -209,10 +244,20 @@ def run(args: argparse.Namespace, report: dict) -> None:
             dropped = (sorted(incumbent["criticals"] - candidate["criticals"])
                        if incumbent.get("criticals") is not None and candidate.get("criticals") is not None
                        else [])
+            added = (sorted(candidate["criticals"] - incumbent["criticals"])
+                     if incumbent.get("criticals") is not None and candidate.get("criticals") is not None
+                     else [])
             row.update({"refusals": refusals, "criticals_dropped": len(dropped),
-                        "dropped_examples": [list(item) for item in dropped[:5]]})
+                        "dropped_examples": [list(item) for item in dropped[:5]],
+                        "criticals_added": len(added),
+                        "added_examples": [list(item) for item in added[:5]]})
             mark = "REFUSE" if refusals else "ok"
-            note = f" dropped {len(dropped)} critical(s)" if dropped else ""
+            notes = []
+            if dropped:
+                notes.append(f"dropped {len(dropped)} critical(s)")
+            if added:
+                notes.append(f"added {len(added)} critical(s)")
+            note = (" " + ", ".join(notes)) if notes else ""
             print(f"{mark:6} {repo.name}/{lang}: {len(paths)} files, incumbent "
                   f"{incumbent['seconds']:g} s, candidate {candidate['seconds']:g} s{note}", flush=True)
             for reason in refusals:
@@ -225,8 +270,7 @@ def run(args: argparse.Namespace, report: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--candidate", required=True, help="ubs of the build to adopt")
-    parser.add_argument("--incumbent", default=str(Path.home() / "ai-society/softwareco/contrib/"
-                                                   "ultimate_bug_scanner-local/ubs"))
+    parser.add_argument("--incumbent", default=_default_incumbent())
     parser.add_argument("--root", default=str(Path.home() / "ai-society"), help="where consumer repos live")
     parser.add_argument("--repo", action="append", default=[], help="scan these repos instead of discovering")
     parser.add_argument("--depth", type=int, default=6)

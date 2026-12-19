@@ -1,0 +1,18 @@
+[Unit]
+Description=Qualify and auto-promote declaratively pinned UBS service generation (AK6924)
+After=network-online.target contrib-all-repos-pull.service contrib-integrate.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tryinget/ai-society/softwareco
+ExecStart=/home/tryinget/ai-society/softwareco/scripts/ubs-promote qualify --auto-promote --soak-hours 24 --full-suite
+# Exit 1 means candidate was held on regression (recorded in ledger.jsonl; live pin unchanged).
+# Exit 2 means ENV_BLOCKED or validation refusal and fails the unit loudly.
+SuccessExitStatus=1
+Environment=TMPDIR=/scratch/ai-society-scratch/ubs-promote
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=200%
+TimeoutStartSec=45m
+NoNewPrivileges=true

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,21 @@ import zlib
 OWNER = Path(__file__).resolve().parents[1]
 INSTALLER = OWNER / "local/hooks/install_offline.py"
 RUNNER = OWNER / "local/hooks/offline_commit.py"
-REAL_SCANNER = Path.home() / "ai-society/softwareco/contrib/ultimate_bug_scanner-local/ubs"
+PIN_SOURCE = OWNER / "local/ubs_service/pin.py"
+STAGED_SOURCE = OWNER / "scripts/ubs-staged.sh"
+REAL_SCANNER = Path(pwd.getpwuid(os.getuid()).pw_dir) / "ai-society/softwareco/contrib/ultimate_bug_scanner-local/ubs"
+STUB_COMMIT = "1" * 40
+
+
+def _load_pin_module():
+    spec = importlib.util.spec_from_file_location("_test_ubs_pin_mod", str(PIN_SOURCE))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+PIN_MOD = _load_pin_module()
 
 NATIVE = '''#!/usr/bin/env python3
 from pathlib import Path
@@ -52,11 +67,25 @@ def environment():
 
 
 class OfflineHookFeature(unittest.TestCase):
+    _real_archive_root: Path | None = None
+    _real_archive_commit: str | None = None
+    _real_archive_ubs_sha: str | None = None
+    _real_archive_tree_sha: str | None = None
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._real_archive_root and cls._real_archive_root.exists():
+            shutil.rmtree(cls._real_archive_root, ignore_errors=True)
+            cls._real_archive_root = None
+
     def setUp(self):
-        self.work = Path(tempfile.mkdtemp(prefix="hook-tests-"))
+        self.work = Path(tempfile.mkdtemp(prefix="hook-tests-")).resolve()
         self.addCleanup(shutil.rmtree, self.work, True)
         self.home = self.work / "home"
-        self.repo = self.home / "ai-society/softwareco/owned/dep-viz"
+        self.workspace = self.home / "ai-society/softwareco"
+        self.state_root = self.work / "ubs-service"
+        self._stage_isolated_shared_sources()
+        self.repo = self.workspace / "owned/dep-viz"
         self.repo.mkdir(parents=True)
         self.log = self.work / "events"
         self.env = dict(environment(), HOME=str(self.home), TMPDIR=str(self.work),
@@ -72,11 +101,44 @@ class OfflineHookFeature(unittest.TestCase):
         self.put("app.py", "print('good')\n")
         self.git("add", ".")
         self.git("commit", "-qm", "fixture seed")
-        self.scanner = self.home / "ai-society/softwareco/contrib/ultimate_bug_scanner-local/ubs"
-        self.scanner.parent.mkdir(parents=True)
-        self.scanner.write_text(SCANNER)
-        self.scanner.chmod(0o755)
+        self.scanner = self.pin_stub_scanner(SCANNER)
         self.common = self.repo / ".git"
+
+    def _stage_isolated_shared_sources(self):
+        for rel in ("local/hooks/install_offline.py", "local/hooks/offline_commit.py",
+                    "scripts/ubs-staged.sh", "local/ubs_service/__init__.py"):
+            dst = self.workspace / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(OWNER / rel, dst)
+        pin_dst = self.workspace / "local/ubs_service/pin.py"
+        pin_text = PIN_SOURCE.read_text(encoding="utf-8")
+        needle = 'return Path(pw_dir) / ".local" / "state" / "ubs-service"'
+        assert needle in pin_text, "pin.py default_state_root marker missing"
+        pin_dst.write_text(pin_text.replace(needle, f"return Path({str(self.state_root)!r})", 1), encoding="utf-8")
+        pin_dst.chmod(0o755)
+        self.installer = self.workspace / "local/hooks/install_offline.py"
+        self.runner = self.workspace / "local/hooks/offline_commit.py"
+        self.pin_py = pin_dst
+
+    def pin_stub_scanner(self, text, commit=STUB_COMMIT):
+        gen = self.state_root / "generations" / commit
+        (gen / "modules").mkdir(parents=True, exist_ok=True)
+        (gen / "modules/.keep").write_text("", encoding="utf-8")
+        scanner = gen / "ubs"
+        scanner.write_text(text, encoding="utf-8")
+        scanner.chmod(0o755)
+        doc = {
+            "schema": PIN_MOD.SCHEMA,
+            "commit": commit,
+            "version": "stub-test",
+            "ubs_sha256": sha(scanner),
+            "tree_sha256": PIN_MOD.compute_tree_sha256(gen),
+            "previous_commit": None,
+            "evidence_ref": "test-stub",
+            "promoted_at": "2026-12-19T00:00:00Z",
+        }
+        (self.state_root / "pin.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return scanner
 
     def git(self, *args, root=None, check=True):
         return subprocess.run(["git", "-C", str(root or self.repo), *args], env=self.env,
@@ -92,7 +154,7 @@ class OfflineHookFeature(unittest.TestCase):
 
     def install(self, root=None, check=True):
         root = root or self.repo
-        result = subprocess.run([sys.executable, str(INSTALLER), "--repo", str(root),
+        result = subprocess.run([sys.executable, str(self.installer), "--repo", str(root),
                                  "--mode", "native-v1", "--native-sha256", sha(root / "scripts/ci/smoke.sh"),
                                  "--native-hook-sha256", sha(root / ".githooks/pre-commit")],
                                 env=self.env, capture_output=True, text=True)
@@ -307,7 +369,7 @@ class OfflineHookFeature(unittest.TestCase):
         self.assertIn("HEAD/index changed during native", result.stderr)
 
     def test_ubs_index_drift_refuses_before_native(self):
-        self.scanner.write_text(SCANNER.replace('sys.exit(1 if',
+        self.scanner = self.pin_stub_scanner(SCANNER.replace('sys.exit(1 if',
             "subprocess.run(['git', '-C', str(Path(os.environ['HOME']) / 'ai-society/softwareco/owned/dep-viz'), 'add', 'control'], check=True)\nsys.exit(1 if"))
         self.stage("app.py", "print('changed')\n")
         self.put("control", "working-only-change\n")
@@ -335,7 +397,7 @@ class OfflineHookFeature(unittest.TestCase):
     def test_missing_native_entry_refuses_install(self):
         self.git("rm", ".githooks/pre-commit")
         # Avoid test helper hashing the removed file; supply a deliberately stale hash.
-        result = subprocess.run([sys.executable, str(INSTALLER), "--repo", str(self.repo),
+        result = subprocess.run([sys.executable, str(self.installer), "--repo", str(self.repo),
                                  "--mode", "native-v1", "--native-sha256", sha(self.repo / "scripts/ci/smoke.sh"),
                                  "--native-hook-sha256", "0" * 64],
                                 env=self.env, capture_output=True, text=True)
@@ -568,11 +630,42 @@ class OfflineHookFeature(unittest.TestCase):
     def use_real_scanner(self):
         if not REAL_SCANNER.is_file():
             self.fail("real service scanner unavailable: qualification cannot be skipped")
+        cls = type(self)
+        if cls._real_archive_root is None:
+            cache = Path(tempfile.mkdtemp(prefix="hook-real-ubs-")).resolve()
+            commit = subprocess.check_output(
+                ["/usr/bin/git", "-C", str(REAL_SCANNER.parent), "rev-parse", "HEAD"], text=True
+            ).strip()
+            gen_cache = cache / commit
+            gen_cache.mkdir(parents=True)
+            arch = subprocess.Popen(
+                ["/usr/bin/git", "-C", str(REAL_SCANNER.parent), "archive", "--format=tar", commit, "ubs", "modules"],
+                stdout=subprocess.PIPE,
+            )
+            subprocess.run(["/usr/bin/tar", "-xf", "-", "-C", str(gen_cache)], stdin=arch.stdout, check=True)
+            arch.stdout.close()
+            if arch.wait() != 0:
+                self.fail("git archive of real scanner failed")
+            cls._real_archive_root = cache
+            cls._real_archive_commit = commit
+            cls._real_archive_ubs_sha = sha(gen_cache / "ubs")
+            cls._real_archive_tree_sha = PIN_MOD.compute_tree_sha256(gen_cache)
+        commit = cls._real_archive_commit
+        gen = self.state_root / "generations" / commit
+        if not gen.exists():
+            shutil.copytree(cls._real_archive_root / commit, gen)
+        doc = {
+            "schema": PIN_MOD.SCHEMA,
+            "commit": commit,
+            "version": "real-incumbent",
+            "ubs_sha256": cls._real_archive_ubs_sha,
+            "tree_sha256": cls._real_archive_tree_sha,
+            "previous_commit": None,
+            "evidence_ref": "test-real-scanner",
+            "promoted_at": "2026-12-19T00:00:00Z",
+        }
+        (self.state_root / "pin.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         self.install()
-        config = self.common / "softwareco-offline-hooks-v1/config.json"
-        meta = json.loads(config.read_text())
-        meta.update(scanner=str(REAL_SCANNER), scanner_sha256=sha(REAL_SCANNER))
-        config.write_text(json.dumps(meta))
 
     def test_real_ubs_both_content_directions(self):
         self.stage("app.py", "print('staged safe')\n")
@@ -631,7 +724,7 @@ class OfflineHookFeature(unittest.TestCase):
         self.install()
         config = self.common / "softwareco-offline-hooks-v1/config.json"
         self.assertIn(" -I ", (config.parent / "pre-commit").read_text())
-        direct = subprocess.run([sys.executable, str(RUNNER), str(config)], cwd=self.repo,
+        direct = subprocess.run([sys.executable, str(self.runner), str(config)], cwd=self.repo,
                                 env=self.env, capture_output=True, text=True)
         self.assertEqual(direct.returncode, 2, direct.stdout + direct.stderr)
         self.assertIn("python3 -I", direct.stderr)
@@ -791,7 +884,7 @@ class OfflineHookFeature(unittest.TestCase):
         self.assertIn("prunable", self.git("worktree", "list", "--porcelain").stdout)
 
     def test_softwareco_mode_is_root_only(self):
-        result = subprocess.run([sys.executable, str(INSTALLER), "--repo", str(self.repo),
+        result = subprocess.run([sys.executable, str(self.installer), "--repo", str(self.repo),
                                  "--mode", "softwareco"], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("root-only", result.stderr)

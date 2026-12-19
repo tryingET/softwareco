@@ -65,6 +65,35 @@ python3 scripts/ubs-adoption-canary.py --candidate /path/to/candidate/ubs --repo
 Run it before step "move `local`" of the rebuild recipe (contrib-upstream skill,
 `references/repos.md`, ultimate_bug_scanner) and record the report path in the adoption task.
 
+## Declarative pin and automated promotion (AK6924 / AK8189)
+
+Live pre-commit hooks (`scripts/ubs-staged.sh`, `local/hooks/offline_commit.py`, and
+`infra/workstation/scripts/quality-gate.sh`) resolve the active scanner through
+`local/ubs_service/pin.py` from `~/.local/state/ubs-service/pin.json` (`ubs-service-pin/v1`),
+pointing at an immutable `chmod -R a-w` `git archive` generation under
+`~/.local/state/ubs-service/generations/<commit>/`. Both `ubs-staged.sh` and `quality-gate.sh`
+fail closed (exit 2) if the pin is missing or invalid—never falling back to an unpinned PATH binary.
+
+Use `scripts/ubs-promote` to manage generations and promotions:
+
+```bash
+# Bootstrap or inspect the live pin
+./scripts/ubs-promote bootstrap <commit> --evidence-ref "<ref>"
+./scripts/ubs-promote status
+
+# Qualify an upstream candidate (sentinels -> checksums/shellcheck/suite -> canary + smoke)
+# Auto-promotes only on strict PASS (0 dropped, 0 added criticals); holds on regressions;
+# requires explicit `approve` when criticals change.
+./scripts/ubs-promote qualify --auto-promote --soak-hours 24 --full-suite
+
+# Approve a finding-diff candidate or roll back (durably denylisting the rolled-back generation)
+./scripts/ubs-promote approve <40-hex-commit> --evidence <64-hex-evidence>
+./scripts/ubs-promote rollback --reason "<why>"
+```
+
+Nightly unattended qualification runs via the user timer `local/ubs_service/systemd/ubs-autopromote.timer`
+(scheduled after `contrib-integrate.service`).
+
 ## Staged rollout
 
 The gate catches what our files reveal in a single run. A second line of defence is to let one
